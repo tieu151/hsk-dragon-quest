@@ -1,119 +1,107 @@
-# 📘 HƯỚNG DẪN CÀI ĐẶT GIAI ĐOẠN 1 (CHO NGƯỜI KHÔNG RÀNH KỸ THUẬT)
+# 📘 HƯỚNG DẪN CÀI ĐẶT GIAI ĐOẠN 1 (DÙNG CHO 1 DỰ ÁN DUY NHẤT)
 
-Tài liệu này hướng dẫn bạn từng bước thiết lập cơ sở dữ liệu **Supabase**, cấu hình gửi email (**SMTP**), đặt đường dẫn xác thực (**Site URL & Redirect URLs**), gán quyền Admin cho `tieule2k5@gmail.com` và tạo sẵn tài khoản kiểm thử `chotieu`.
-
----
-
-## Bước 1: Tạo 2 Project Supabase tách biệt (Thử nghiệm & Chạy thật)
-> **Vì sao cần 2 project?** Để khi sửa code hoặc chạy thử nghiệm không bao giờ làm hỏng hay xóa nhầm dữ liệu của học viên thật.
-
-1. Mở [https://supabase.com/dashboard](https://supabase.com/dashboard) và đăng nhập (nhớ bật xác thực 2 bước 2FA cho tài khoản Supabase của bạn).
-2. Bấm nút xanh **New project** tạo project thứ nhất:
-   - **Name**: `hsk-dragon-quest-dev` *(dùng cho máy cá nhân & nhánh Preview)*.
-   - **Database Password**: bấm **Generate a password**, lưu mật khẩu này vào trình quản lý mật khẩu an toàn.
-   - **Region**: chọn **Southeast Asia (Singapore)** để tốc độ về Việt Nam nhanh nhất.
-   - **Pricing Plan**: **Free ($0/tháng)**.
-3. Lặp lại thao tác trên để tạo project thứ hai tên là **`hsk-dragon-quest-prod`** *(dùng riêng cho tên miền Production chính thức `https://hsk-dragon-quest.vercel.app`)*.
-4. Trong mỗi project, vào menu trái **Project Settings (biểu tượng bánh răng ⚙️) → API**:
-   - Sao chép **Project URL** → đây là `SUPABASE_URL`.
-   - Tại mục *Project API keys*:
-     - Sao chép khóa **`anon` `public`** → đây là `SUPABASE_ANON_KEY`.
-     - Bấm **Reveal** ở dòng **`service_role` `secret`** và sao chép → đây là `SUPABASE_SERVICE_ROLE_KEY` *(⚠️ Khóa tối mật, tuyệt đối không gửi cho ai và chỉ dán vào phần biến môi trường máy chủ Vercel)*.
+Tài liệu này đã được rút gọn để bạn làm trên **1 Project Supabase duy nhất** kết nối với **1 Project Vercel duy nhất** (`https://hsk-dragon-quest.vercel.app`), hoàn toàn thao tác bằng chuột trên trình duyệt, không cần tách môi trường thử nghiệm phức tạp.
 
 ---
 
-## Bước 2: Chạy File Khởi Tạo Bảng & Bảo Mật RLS (Migration SQL)
-Thực hiện lần lượt trên cả `hsk-dragon-quest-dev` và `hsk-dragon-quest-prod`:
+## Bước 1: Tạo 1 Project Supabase duy nhất & lấy 3 mã khóa
+*(Nếu bạn đã tạo sẵn 1 project Supabase rồi thì bỏ qua mục 1–3, vào thẳng mục 4 để lấy mã khóa).*
 
-1. Trên thanh menu trái của Supabase Dashboard, bấm **SQL Editor** → bấm **+ New query**.
-2. Mở file `supabase/migrations/20261121000000_init_panda_hsk.sql` trên máy bạn, sao chép toàn bộ nội dung dán vào ô SQL Editor rồi bấm nút xanh **Run** (góc dưới bên phải). Đợi báo *Success*.
-3. Bấm **+ New query** lần nữa, sao chép toàn bộ nội dung file `supabase/migrations/20261201000000_phase1_security_auth_rls.sql`, dán vào rồi bấm **Run**.
-4. **Kiểm tra chứng minh bảo mật RLS ngay tại chỗ**:
-   - Bấm **+ New query**, dán nội dung file `supabase/tests/rls_security_test.sql` rồi bấm **Run**.
-   - Ở tab **Messages** phía dưới sẽ hiện: `✅ ALL 5 RLS & PRIVILEGE SECURITY TESTS PASSED!` *(Toàn bộ dữ liệu thử tự động hoàn tác `ROLLBACK`, không để lại rác trong bảng)*.
-
----
-
-## Bước 3: Đặt đúng Site URL & Redirect URLs (Rất quan trọng!)
-Nếu điền sai bước này, link xác minh email, quên mật khẩu và đăng nhập Google sẽ báo lỗi.
-
-Vào menu trái **Authentication → URL Configuration**:
-
-### A. Trên project `hsk-dragon-quest-prod` (Chạy thật):
-- **Site URL**:
-  ```text
-  https://hsk-dragon-quest.vercel.app
-  ```
-- **Redirect URLs** → bấm **Add URL** và thêm:
-  ```text
-  https://hsk-dragon-quest.vercel.app/api/auth?action=callback
-  ```
-
-### B. Trên project `hsk-dragon-quest-dev` (Chạy thử máy cá nhân / Preview):
-- **Site URL**:
-  ```text
-  http://localhost:3000
-  ```
-- **Redirect URLs** → thêm:
-  ```text
-  http://localhost:3000/api/auth?action=callback
-  https://*-tieu151.vercel.app/api/auth?action=callback
-  ```
-- Bấm **Save changes**.
+1. Mở [https://supabase.com/dashboard](https://supabase.com/dashboard) và đăng nhập.
+2. Bấm nút xanh **New project**:
+   - **Name**: `hsk-dragon-quest`
+   - **Database Password**: bấm **Generate a password** (lưu lại mật khẩu này vào nơi an toàn).
+   - **Region**: chọn **Southeast Asia (Singapore)** (gần Việt Nam nhất, tải nhanh nhất).
+   - **Pricing Plan**: **Free ($0/tháng)** → bấm **Create new project** và đợi khoảng 1 phút cho khởi tạo xong.
+3. Nhìn thanh menu bên trái của Supabase, bấm biểu tượng bánh răng **Project Settings (⚙️) → chọn mục API** (hoặc **Data API** / **API Keys**):
+   - Sao chép **Project URL** (có dạng `https://xxxx.supabase.co`) → đây là **`SUPABASE_URL`**.
+   - Sao chép khóa **`anon` / `public`** → đây là **`SUPABASE_ANON_KEY`**.
+   - Ở dòng **`service_role` / `secret`**, bấm **Reveal** rồi sao chép → đây là **`SUPABASE_SERVICE_ROLE_KEY`** *(⚠️ Khóa bí mật chỉ dán vào Vercel ở Bước 2, tuyệt đối không gửi cho ai)*.
 
 ---
 
-## Bước 4: Cấu hình Gửi Email Riêng (Custom SMTP)
-> **Theo tài liệu chính thức của Supabase**: Dịch vụ gửi email mặc định của Supabase chỉ cho phép tối đa **2 email/giờ** (chỉ để thử nội bộ). Với khoảng 100 người dùng, chỉ cần 3 người đăng ký cùng lúc là người thứ 3 không nhận được email xác minh!
+## Bước 2: Điền 4 Biến Môi Trường vào Vercel
+1. Mở [https://vercel.com/dashboard](https://vercel.com/dashboard) → bấm vào dự án **`hsk-dragon-quest`**.
+2. Bấm tab **Settings** (trên thanh ngang) → chọn **Environment Variables** (menu bên trái).
+3. Lần lượt thêm **4 dòng** dưới đây (ở mỗi dòng, nhớ **tích chọn cả 3 ô `Production`, `Preview`, `Development`** để mọi đường link của dự án đều dùng chung đúng 1 cơ sở dữ liệu duy nhất):
 
-Cách cấu hình miễn phí với **Brevo** (miễn phí **300 email/ngày = ~9.000 email/tháng**, không bắt buộc mua tên miền riêng ngay) hoặc **Resend** (miễn phí **3.000 email/tháng** nếu có tên miền):
+| Tên biến (Key) | Giá trị điền vào (Value) |
+| :--- | :--- |
+| `SUPABASE_URL` | Dán *Project URL* lấy ở Bước 1 |
+| `SUPABASE_ANON_KEY` | Dán khóa *`anon` `public`* lấy ở Bước 1 |
+| `SUPABASE_SERVICE_ROLE_KEY` | Dán khóa *`service_role` `secret`* lấy ở Bước 1 |
+| `SITE_URL` | `https://hsk-dragon-quest.vercel.app` |
 
-### Cách dễ nhất khi dùng tên miền miễn phí `.vercel.app` — Dùng Brevo SMTP:
-1. Đăng ký miễn phí tại [https://www.brevo.com](https://www.brevo.com) bằng email của bạn và xác minh địa chỉ người gửi (**Senders & IP → Senders**).
-2. Vào góc phải trên cùng Brevo → **SMTP & API → tab SMTP**:
-   - **SMTP Server**: `smtp-relay.brevo.com`
-   - **Port**: `587`
-   - **Login**: địa chỉ email đăng nhập Brevo của bạn.
-   - Bấm **Generate a new SMTP key** → sao chép mã khóa SMTP (chỉ hiện 1 lần).
-3. Quay lại Supabase Dashboard → **Authentication → Emails → tab SMTP Settings**:
-   - Bật công tắc **Enable Custom SMTP**.
-   - **Sender email**: địa chỉ người gửi đã xác minh trên Brevo.
+4. Bấm **Save**. Sau khi lưu xong, qua tab **Deployments** trên Vercel → bấm dấu **`⋯`** ở bản deploy mới nhất → chọn **Redeploy** để Vercel nhận 4 biến vừa điền.
+
+---
+
+## Bước 3: Chạy 2 File SQL Tạo Bảng & Bảo Mật Dữ Liệu
+1. Quay lại trang quản lý **Supabase** của dự án → nhìn menu trái bấm **SQL Editor** → bấm **+ New query**.
+2. Mở file `supabase/migrations/20261121000000_init_panda_hsk.sql` trong thư mục dự án trên máy bạn → copy toàn bộ nội dung dán vào ô trắng trên Supabase → bấm nút xanh **Run** (góc dưới phải). Chờ hiện chữ *Success*.
+3. Bấm **+ New query** lần nữa → copy toàn bộ nội dung file `supabase/migrations/20261201000000_phase1_security_auth_rls.sql` dán vào → bấm **Run**. Chờ hiện chữ *Success*.
+4. *(Tùy chọn kiểm tra nhanh)*: Bấm **+ New query** → dán nội dung file `supabase/tests/rls_security_test.sql` → bấm **Run**. Thấy dòng báo `✅ ALL 5 RLS & PRIVILEGE SECURITY TESTS PASSED!` ở mục *Messages* là toàn bộ hàng rào bảo mật đã khóa chặt thành công!
+
+---
+
+## Bước 4: Đặt Đường Dẫn Xác Thực (Site URL & Redirect URLs)
+Nếu bỏ sót bước này, khi bấm link xác nhận trong email hoặc đăng nhập Google sẽ bị báo lỗi chuyển hướng.
+
+1. Trên menu trái **Supabase**, vào **Authentication → URL Configuration**.
+2. Tại ô **Site URL**, điền đúng tên miền cố định của bạn:
+   ```text
+   https://hsk-dragon-quest.vercel.app
+   ```
+3. Tại mục **Redirect URLs**, bấm **Add URL** và thêm lần lượt 2 dòng sau (để chạy được trên cả tên miền chính lẫn link nhánh Vercel):
+   ```text
+   https://hsk-dragon-quest.vercel.app/api/auth?action=callback
+   https://*-tieu151.vercel.app/api/auth?action=callback
+   ```
+4. Bấm **Save changes**.
+
+---
+
+## Bước 5: Cấu Hình Gửi Email Xác Minh (SMTP Miễn Phí) & Đăng Nhập Google
+
+### 5A. Gửi email xác minh bằng Brevo (Miễn phí 300 email/ngày)
+> **Lý do**: Mặc định Supabase chỉ cho gửi **2 email/giờ** nên người thứ 3 đăng ký sẽ không nhận được thư kích hoạt.
+
+1. Tạo tài khoản miễn phí tại [https://www.brevo.com](https://www.brevo.com) (bằng Gmail của bạn) → vào **Senders & IP → Senders** xác nhận địa chỉ email gửi đi.
+2. Bấm vào tên tài khoản ở góc trên bên phải Brevo → chọn **SMTP & API** → qua tab **SMTP** → bấm **Generate a new SMTP key** và copy mã hiện ra.
+3. Quay lại **Supabase → Authentication → Emails → tab SMTP Settings** → bật **Enable Custom SMTP** và điền:
+   - **Sender email**: email bạn vừa xác minh trên Brevo
    - **Sender name**: `HSK Dragon Quest`
    - **Host**: `smtp-relay.brevo.com`
    - **Port number**: `587`
-   - **Username**: giá trị *Login* bên Brevo.
-   - **Password**: dán *SMTP key* vừa tạo.
+   - **Username**: dòng *Login* hiển thị trong trang SMTP của Brevo
+   - **Password**: dán mã *SMTP key* vừa copy
    - Bấm **Save**.
-4. Cũng trong mục **Authentication → Sign In / Providers → Email**:
-   - Đảm bảo **Confirm email** đang **BẬT (ON)**.
-   - Đặt **Minimum password length** = `10`.
-   *(Lưu ý: Nút "Prevent use of leaked passwords" trên Supabase chỉ mở cho gói trả phí Pro, nhưng code máy chủ `api/auth.js` của chúng ta đã tích hợp sẵn bộ kiểm tra mật khẩu lộ HaveIBeenPwned miễn phí để bảo vệ bạn ngay trên gói Free!).*
+4. Vào **Authentication → Sign In / Providers → Email**: kiểm tra mục **Confirm email** đang **BẬT**, và ô **Minimum password length** điền số `10` → bấm **Save**.
+
+### 5B. Bật Đăng nhập bằng Google
+1. Trong **Supabase → Authentication → Sign In / Providers → Google**, copy đường dẫn **Callback URL (for OAuth)** (có dạng `https://xxxx.supabase.co/auth/v1/callback`).
+2. Mở [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials) → bấm **+ CREATE CREDENTIALS → OAuth client ID → Web application** → dán đường dẫn vừa copy vào mục **Authorized redirect URIs** → bấm **Create**.
+3. Copy **Client ID** và **Client Secret** Google cấp, dán ngược lại vào mục **Google** trên Supabase → bật **Enable Sign in with Google** → bấm **Save**.
 
 ---
 
-## Bước 5: Bật Đăng nhập Google trên Supabase
-1. Mở [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials).
-2. Bấm **+ CREATE CREDENTIALS → OAuth client ID → Web application**.
-3. Tại mục **Authorized redirect URIs**, mở Supabase Dashboard (**Authentication → Sign In / Providers → Google**) để sao chép dòng **Callback URL (for OAuth)** (có dạng `https://<ma-project>.supabase.co/auth/v1/callback`) dán vào Google Cloud Console rồi bấm **Create**.
-4. Sao chép **Client ID** và **Client Secret** từ Google dán ngược lại vào mục **Google** trong Supabase Dashboard → bật **Enable Sign in with Google** → bấm **Save**.
+## Bước 6: Cấp Quyền Quản Trị (Admin) Duy Nhất Cho `tieule2k5@gmail.com`
+1. Mở trang web của bạn, bấm **Đăng ký mới** bằng email chính chủ **`tieule2k5@gmail.com`** rồi mở Gmail bấm link xác nhận.
+2. Vào **Supabase → SQL Editor → + New query**, copy nội dung trong file `supabase/seed_admin_manual.sql` dán vào rồi bấm **Run**.
+3. Hiện thông báo `Đã gán quyền Admin thành công cho tieule2k5@gmail.com` là xong!
 
 ---
 
-## Bước 6: Gán quyền Admin duy nhất cho `tieule2k5@gmail.com`
-1. Mở trang web của bạn, đăng ký tài khoản bằng email **`tieule2k5@gmail.com`** và bấm link xác nhận trong hộp thư Gmail.
-2. Mở **Supabase Dashboard → SQL Editor → + New query**, dán nội dung file `supabase/seed_admin_manual.sql` rồi bấm **Run**.
-3. Màn hình báo `Đã gán quyền Admin thành công cho tieule2k5@gmail.com` là hoàn tất! *(Không bất kỳ ai khác có thể tự nâng quyền qua giao diện hay API).*
-
----
-
-## Bước 7: Tạo sẵn tài khoản kiểm thử `chotieu` (Không lưu mật khẩu vào code)
-Trên máy của bạn, sau khi tạo file `.env` (chứa `SUPABASE_URL` và `SUPABASE_SERVICE_ROLE_KEY`), mở PowerShell tại thư mục dự án và chạy:
-
-```powershell
-$env:SEED_USERNAME="chotieu"
-$env:SEED_EMAIL="tieule2k5+chotieu@gmail.com"
-$env:SEED_PASSWORD="<nhap_mat_khau_cua_ban_tai_day>"
-npm run provision:user
-```
-*(Mẹo: Địa chỉ `tieule2k5+chotieu@gmail.com` là bí danh hộp thư hợp lệ của Gmail — mọi thư gửi tới địa chỉ này sẽ tự động rơi thẳng vào hộp thư `tieule2k5@gmail.com` của bạn mà vẫn tách riêng với tài khoản Admin chính!).*
-Sau khi chạy xong, người dùng có thể gõ thẳng `chotieu` vào ô **Email hoặc Tên đăng nhập** để đăng nhập!
+## Bước 7: Tạo Sẵn Tài Khoản Người Dùng `chotieu` (Làm Ngay Trên Web Không Cần Gõ Lệnh)
+1. Vào **Supabase → Authentication → Users** → bấm nút xanh **Add user** (góc trên bên phải) → chọn **Create new user**:
+   - **Email Address**: `tieule2k5+chotieu@gmail.com` *(đây là bí danh hộp thư phụ hợp lệ của Gmail, mọi thông báo vẫn gửi về hộp thư `tieule2k5@gmail.com` của bạn nhưng tách riêng khỏi tài khoản Admin chính)*.
+   - **User Password**: nhập mật khẩu bạn đã chọn cho tài khoản này.
+   - Tích chọn ô ✅ **Auto Confirm User**.
+   - Bấm **Create user**.
+2. Vào **Supabase → SQL Editor → + New query**, dán 4 dòng lệnh ngắn sau rồi bấm **Run** để gắn tên đăng nhập `chotieu`:
+   ```sql
+   UPDATE public.profiles
+   SET username = 'chotieu', display_name = 'Chợ Tiêu'
+   WHERE lower(email) = 'tieule2k5+chotieu@gmail.com';
+   ```
+3. **Hoàn tất!** Từ giờ trên trang web, bạn chỉ cần gõ **`chotieu`** và mật khẩu vào ô Đăng nhập là vào thẳng tài khoản, dữ liệu lưu vĩnh viễn trên Supabase không bao giờ tự mất nữa!
