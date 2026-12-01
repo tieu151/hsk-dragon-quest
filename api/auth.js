@@ -1,331 +1,594 @@
-// Panda HSK — API xác thực phía máy chủ (Vercel Serverless Function)
-// Gộp mọi thao tác vào 1 function để không vượt giới hạn số function của gói Hobby.
-//
-// Các action (POST JSON { action, ... }):
-//   - check-username     : kiểm tra tên đăng nhập còn trống hay không
-//   - register           : tạo tài khoản đã xác nhận sẵn (KHÔNG cần tắt "Confirm email")
-//                          + sinh MÃ KHÔI PHỤC dùng một lần
-//   - reset-password     : quên mật khẩu → đặt lại bằng tên đăng nhập + mã khôi phục
-//   - new-recovery-code  : (cần đăng nhập + mật khẩu hiện tại) tạo mã khôi phục mới
-//   - activate           : tự kích hoạt tài khoản cũ bị kẹt "Email not confirmed" (khi mật khẩu đúng)
-//
-// Không cần SMTP, không cần chạy SQL migration, không cần chỉnh Supabase Dashboard.
-// Mã khôi phục chỉ lưu dạng băm scrypt trong auth.users.app_metadata (người dùng không tự sửa được).
+// HSK Dragon Quest — API Xác thực Bảo mật Phía Máy Chủ (Supabase Auth + @supabase/ssr httpOnly Cookies)
+import {
+  registerSchema,
+  loginSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
+  changePasswordSchema,
+  logoutSchema,
+  passwordContainsIdentifier,
+  formatZodError
+} from '../lib/schemas.js';
+import {
+  getClientIp,
+  getSiteUrl,
+  verifyCsrfOrigin,
+  checkRateLimit,
+  checkLeakedPassword,
+  verifyTurnstileCaptcha,
+  parseJsonBody
+} from '../lib/security.js';
+import {
+  getSupabaseEnv,
+  createSupabaseSsrClient,
+  createSupabaseAdminClient,
+  clearAllSupabaseCookies
+} from '../lib/supabase-server.js';
 
-import crypto from 'node:crypto';
+const GENERIC_LOGIN_ERROR = 'Email hoặc mật khẩu không đúng.';
+const GENERIC_RATE_LIMIT_ERROR = 'Bạn thao tác quá nhiều lần. Vui lòng đợi vài phút rồi thử lại.';
+const SERVICE_NOT_READY_ERROR =
+  'Máy chủ xác thực chưa được cấu hình đầy đủ (SUPABASE_URL / SUPABASE_ANON_KEY). Vui lòng liên hệ quản trị viên.';
 
-export const USERNAME_DOMAIN = 'pandahsk.app';
-export const MIN_PASSWORD = 8;
-export const MAX_PASSWORD = 72;
-const USERNAME_RE = /^[a-z0-9_]{3,24}$/;
-const RESERVED_USERNAMES = new Set([
-  'admin', 'administrator', 'root', 'support', 'system', 'panda', 'pandahsk', 'moderator',
-  'mod', 'null', 'undefined', 'guest', 'khach', 'api', 'auth', 'test', 'owner', 'staff'
-]);
-const ALLOWED_AVATARS = ['🐼', '🐉', '🐯', '🦊', '🦁', '🐰', '🦅', '🦄'];
-const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 ký tự, bỏ 0/O/1/I dễ nhầm
-
-// ---------- Tiện ích thuần (được export để kiểm thử) ----------
-
-export function normalizeUsername(raw) {
-  return String(raw || '').trim().toLowerCase().replace(/^@+/, '');
+function sendRedirect(res, location) {
+  res.setHeader('Location', location);
+  res.statusCode = 302;
+  if (typeof res.end === 'function') res.end();
+  return res;
 }
 
-export function validateUsername(raw) {
-  const u = normalizeUsername(raw);
-  if (!u) return { ok: false, error: 'Vui lòng nhập tên đăng nhập.' };
-  if (!USERNAME_RE.test(u)) {
-    return { ok: false, error: 'Tên đăng nhập dài 3–24 ký tự, chỉ gồm chữ thường không dấu (a-z), số (0-9) và gạch dưới (_).' };
+function getQueryParams(req) {
+  if (req.query && typeof req.query === 'object') return req.query;
+  try {
+    const u = new URL(req.url || '/', 'http://localhost');
+    return Object.fromEntries(u.searchParams.entries());
+  } catch {
+    return {};
   }
-  if (RESERVED_USERNAMES.has(u)) return { ok: false, error: 'Tên đăng nhập này được hệ thống giữ lại. Vui lòng chọn tên khác.' };
-  return { ok: true, username: u };
 }
 
-export function validateNewPassword(password, username = '') {
-  const p = String(password || '');
-  if (p.length < MIN_PASSWORD) return { ok: false, error: `Mật khẩu cần tối thiểu ${MIN_PASSWORD} ký tự.` };
-  if (p.length > MAX_PASSWORD) return { ok: false, error: `Mật khẩu tối đa ${MAX_PASSWORD} ký tự.` };
-  if (!/[A-Za-z]/.test(p) || !/\d/.test(p)) return { ok: false, error: 'Mật khẩu cần có cả chữ cái và chữ số.' };
-  const u = normalizeUsername(username);
-  if (u.length >= 4 && p.toLowerCase().includes(u)) {
-    return { ok: false, error: 'Mật khẩu không được chứa tên đăng nhập.' };
-  }
-  return { ok: true };
-}
-
-export function usernameToEmail(username) {
-  return `${normalizeUsername(username)}@${USERNAME_DOMAIN}`;
-}
-
-export function generateRecoveryCode() {
-  const bytes = crypto.randomBytes(16);
-  let raw = '';
-  for (const b of bytes) raw += RECOVERY_ALPHABET[b & 31];
-  return raw.match(/.{4}/g).join('-');
-}
-
-export function normalizeRecoveryCode(code) {
-  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-}
-
-export function hashRecoveryCode(code, salt = crypto.randomBytes(16).toString('hex')) {
-  const hash = crypto.scryptSync(normalizeRecoveryCode(code), salt, 32).toString('hex');
-  return { v: 1, salt, hash, created_at: new Date().toISOString() };
-}
-
-export function verifyRecoveryCode(code, record) {
-  if (!record?.salt || !record?.hash) return false;
-  const norm = normalizeRecoveryCode(code);
-  if (norm.length !== 16) return false;
-  const expected = Buffer.from(record.hash, 'hex');
-  const actual = crypto.scryptSync(norm, record.salt, 32);
-  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
-}
-
-function cleanDisplayName(name, fallback) {
-  const v = String(name || '').replace(/[<>"'`]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
-  return v || fallback;
-}
-
-// ---------- Giới hạn tần suất (best-effort trong bộ nhớ của instance) ----------
-
-const buckets = new Map();
-export function rateLimit(key, max, windowMs) {
-  const now = Date.now();
-  const b = buckets.get(key);
-  if (!b || b.reset <= now) {
-    buckets.set(key, { count: 1, reset: now + windowMs });
-    return true;
-  }
-  b.count += 1;
-  if (buckets.size > 5000) {
-    for (const [k, v] of buckets) if (v.reset <= now) buckets.delete(k);
-  }
-  return b.count <= max;
-}
-export function _resetRateLimits() { buckets.clear(); }
-
-// ---------- Gọi Supabase REST ----------
-
-function getEnv() {
+function toSafeClientUser(authUser, profileRow = null) {
+  if (!authUser) return null;
+  const username =
+    profileRow?.username ||
+    authUser.user_metadata?.username ||
+    (authUser.email ? authUser.email.split('@')[0] : 'hocvien');
   return {
-    url: String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, ''),
-    anon: String(process.env.SUPABASE_ANON_KEY || '').trim(),
-    service: String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()
+    id: authUser.id,
+    email: profileRow?.email || authUser.email || '',
+    username,
+    displayName:
+      profileRow?.display_name ||
+      authUser.user_metadata?.display_name ||
+      username,
+    avatar: profileRow?.avatar_url || authUser.user_metadata?.avatar_url || '🐼',
+    migratedFromLocal: Boolean(profileRow?.migrated_from_local),
+    createdAt: profileRow?.created_at || authUser.created_at || null
   };
 }
 
-async function sb(env, path, { method = 'GET', key, token, body } = {}) {
-  const res = await fetch(`${env.url}${path}`, {
-    method,
+async function handleGetSession(req, res) {
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return res.status(200).json({ ok: true, authReady: false, authenticated: false, user: null });
+  }
+
+  const { data: userData, error: userErr } = await supabase.auth.getUser();
+  if (userErr || !userData?.user) {
+    return res.status(200).json({ ok: true, authReady: true, authenticated: false, user: null });
+  }
+
+  const authUser = userData.user;
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('id, email, username, display_name, avatar_url, is_banned, deleted_at, migrated_from_local, last_seen_at, created_at')
+    .eq('id', authUser.id)
+    .maybeSingle();
+
+  if (profile?.is_banned || profile?.deleted_at) {
+    await supabase.auth.signOut();
+    clearAllSupabaseCookies(req, res);
+    return res.status(403).json({
+      ok: false,
+      authenticated: false,
+      banned: Boolean(profile?.is_banned),
+      error: 'Tài khoản này đã bị khóa hoặc đang trong thời gian chờ xóa.'
+    });
+  }
+
+  // Cập nhật last_seen_at tối đa mỗi 5 phút 1 lần để giảm tải ghi DB
+  const lastSeenMs = profile?.last_seen_at ? Date.parse(profile.last_seen_at) : 0;
+  if (!lastSeenMs || Date.now() - lastSeenMs > 5 * 60 * 1000) {
+    await supabase
+      .from('profiles')
+      .update({ last_seen_at: new Date().toISOString() })
+      .eq('id', authUser.id);
+  }
+
+  return res.status(200).json({
+    ok: true,
+    authReady: true,
+    authenticated: true,
+    user: toSafeClientUser(authUser, profile)
+  });
+}
+
+async function handleGetOAuthStart(req, res, query, ip) {
+  const adminClient = createSupabaseAdminClient();
+  const allowed = await checkRateLimit(adminClient, `oauth:${ip}`, 15, 10 * 60);
+  if (!allowed) {
+    return sendRedirect(res, '/?auth_error=rate_limit');
+  }
+
+  const provider = String(query.provider || '').toLowerCase();
+  if (provider !== 'google') {
+    return res.status(400).json({ ok: false, error: 'Chỉ hỗ trợ đăng nhập qua Google.' });
+  }
+
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return sendRedirect(res, '/?auth_error=server_not_configured');
+  }
+
+  const siteUrl = getSiteUrl(req);
+  const { data, error } = await supabase.auth.signInWithOAuth({
+    provider: 'google',
+    options: {
+      redirectTo: `${siteUrl}/api/auth?action=callback`,
+      queryParams: { prompt: 'select_account' }
+    }
+  });
+
+  if (error || !data?.url) {
+    return sendRedirect(res, '/?auth_error=oauth_unavailable');
+  }
+
+  return sendRedirect(res, data.url);
+}
+
+async function handleGetCallback(req, res, query) {
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return sendRedirect(res, '/?auth_error=server_not_configured');
+  }
+
+  const code = String(query.code || '').trim();
+  const tokenHash = String(query.token_hash || '').trim();
+  const otpType = String(query.type || '').trim();
+  const nextMode = String(query.next || '').trim();
+
+  let authError = null;
+  if (code) {
+    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    authError = error;
+  } else if (tokenHash && otpType) {
+    const { error } = await supabase.auth.verifyOtp({
+      token_hash: tokenHash,
+      type: otpType
+    });
+    authError = error;
+  } else {
+    return sendRedirect(res, '/?auth_error=invalid_callback');
+  }
+
+  if (authError) {
+    clearAllSupabaseCookies(req, res);
+    return sendRedirect(res, '/?auth_error=expired_or_invalid_link');
+  }
+
+  const { data: userData } = await supabase.auth.getUser();
+  if (userData?.user) {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('is_banned, deleted_at')
+      .eq('id', userData.user.id)
+      .maybeSingle();
+
+    if (profile?.is_banned || profile?.deleted_at) {
+      await supabase.auth.signOut();
+      clearAllSupabaseCookies(req, res);
+      return sendRedirect(res, '/?auth_error=account_locked');
+    }
+
+    await supabase
+      .from('profiles')
+      .update({ last_seen_at: new Date().toISOString() })
+      .eq('id', userData.user.id);
+  }
+
+  if (otpType === 'recovery' || nextMode === 'reset-password') {
+    return sendRedirect(res, '/?auth_mode=reset-password');
+  }
+  return sendRedirect(res, '/?auth_verified=1');
+}
+
+async function handlePostRegister(req, res, rawBody, ip) {
+  const parsed = registerSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: formatZodError(parsed.error) });
+  }
+  const input = parsed.data;
+  const adminClient = createSupabaseAdminClient();
+
+  const ipOk = await checkRateLimit(adminClient, `reg:ip:${ip}`, 5, 15 * 60);
+  const emailOk = await checkRateLimit(adminClient, `reg:em:${input.email}`, 3, 15 * 60);
+  if (!ipOk || !emailOk) {
+    return res.status(429).json({ ok: false, error: GENERIC_RATE_LIMIT_ERROR });
+  }
+
+  const captcha = await verifyTurnstileCaptcha(input.captchaToken, ip);
+  if (!captcha.ok) {
+    return res.status(400).json({ ok: false, error: captcha.error });
+  }
+
+  const leakCheck = await checkLeakedPassword(input.password);
+  if (leakCheck.leaked) {
+    return res.status(400).json({
+      ok: false,
+      error:
+        'Mật khẩu này đã xuất hiện trong cơ sở dữ liệu mật khẩu bị rò rỉ công khai. Vui lòng chọn mật khẩu khác an toàn hơn.'
+    });
+  }
+
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return res.status(503).json({ ok: false, error: SERVICE_NOT_READY_ERROR });
+  }
+
+  const siteUrl = getSiteUrl(req);
+  const displayName = input.displayName || input.username || input.email.split('@')[0];
+
+  const { data, error } = await supabase.auth.signUp({
+    email: input.email,
+    password: input.password,
+    options: {
+      emailRedirectTo: `${siteUrl}/api/auth?action=callback`,
+      data: {
+        display_name: displayName,
+        ...(input.username ? { username: input.username } : {}),
+        avatar_url: input.avatar
+      }
+    }
+  });
+
+  // Bắt buộc xác minh email: nếu Supabase cấu hình sai trả về session sớm khi chưa confirm email thì xóa ngay
+  if (data?.session && !data?.user?.email_confirmed_at) {
+    await supabase.auth.signOut();
+    clearAllSupabaseCookies(req, res);
+  }
+
+  // CHỐNG DÒ EMAIL (Anti-Enumeration):
+  // Dù email đã tồn tại hay vừa tạo mới, luôn trả về cùng 1 thông báo thành công chung chung!
+  if (error) {
+    const lowMsg = String(error.message || '').toLowerCase();
+    const isAlreadyRegistered =
+      lowMsg.includes('already') ||
+      lowMsg.includes('exists') ||
+      error.code === 'user_already_exists' ||
+      error.status === 422;
+
+    if (!isAlreadyRegistered) {
+      if (error.status === 429 || lowMsg.includes('rate limit')) {
+        return res.status(429).json({ ok: false, error: GENERIC_RATE_LIMIT_ERROR });
+      }
+      return res.status(400).json({
+        ok: false,
+        error: 'Không thể xử lý đăng ký lúc này. Vui lòng kiểm tra lại thông tin và thử lại.'
+      });
+    }
+  }
+
+  return res.status(200).json({
+    ok: true,
+    requiresEmailVerification: true,
+    message:
+      'Nếu địa chỉ email hợp lệ, chúng tôi đã gửi liên kết xác minh tới hộp thư của bạn. Vui lòng mở email (kiểm tra cả mục Spam/Quảng cáo) và bấm xác nhận trước khi đăng nhập.'
+  });
+}
+
+async function handlePostLogin(req, res, rawBody, ip) {
+  const parsed = loginSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: GENERIC_LOGIN_ERROR });
+  }
+  const { identifier, password, captchaToken } = parsed.data;
+  const adminClient = createSupabaseAdminClient();
+
+  const ipOk = await checkRateLimit(adminClient, `login:ip:${ip}`, 8, 10 * 60);
+  const idOk = await checkRateLimit(adminClient, `login:id:${identifier}`, 5, 10 * 60);
+  if (!ipOk || !idOk) {
+    return res.status(429).json({ ok: false, error: GENERIC_RATE_LIMIT_ERROR });
+  }
+
+  const captcha = await verifyTurnstileCaptcha(captchaToken, ip);
+  if (!captcha.ok) {
+    return res.status(400).json({ ok: false, error: captcha.error });
+  }
+
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return res.status(503).json({ ok: false, error: SERVICE_NOT_READY_ERROR });
+  }
+
+  // Cho phép đăng nhập bằng Email hoặc Username (VD: chotieu) mà không tiết lộ tài khoản tồn tại
+  let resolvedEmail = identifier;
+  if (!identifier.includes('@')) {
+    let foundEmail = null;
+    if (adminClient) {
+      const { data } = await adminClient.rpc('rpc_resolve_login_email', {
+        p_identifier: identifier
+      });
+      if (data && typeof data === 'string') {
+        foundEmail = data.trim().toLowerCase();
+      }
+    }
+    // Dùng email giả định nếu không tìm thấy username để vẫn chạy qua GoTrue (tránh lộ timing & lỗi khác biệt)
+    resolvedEmail = foundEmail || 'nonexistent_account_check@invalid.local';
+  }
+
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: resolvedEmail,
+    password
+  });
+
+  if (error || !data?.user) {
+    clearAllSupabaseCookies(req, res);
+    return res.status(401).json({ ok: false, error: GENERIC_LOGIN_ERROR });
+  }
+
+  if (!data.user.email_confirmed_at) {
+    await supabase.auth.signOut();
+    clearAllSupabaseCookies(req, res);
+    return res.status(401).json({ ok: false, error: GENERIC_LOGIN_ERROR });
+  }
+
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('id, email, username, display_name, avatar_url, is_banned, deleted_at, migrated_from_local, created_at')
+    .eq('id', data.user.id)
+    .maybeSingle();
+
+  if (profile?.is_banned || profile?.deleted_at) {
+    await supabase.auth.signOut();
+    clearAllSupabaseCookies(req, res);
+    return res.status(403).json({
+      ok: false,
+      error: 'Tài khoản này hiện đang bị khóa hoặc đã yêu cầu xóa.'
+    });
+  }
+
+  await supabase
+    .from('profiles')
+    .update({ last_seen_at: new Date().toISOString() })
+    .eq('id', data.user.id);
+
+  return res.status(200).json({
+    ok: true,
+    user: toSafeClientUser(data.user, profile)
+  });
+}
+
+async function handlePostForgotPassword(req, res, rawBody, ip) {
+  const parsed = forgotPasswordSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: formatZodError(parsed.error) });
+  }
+  const { email, captchaToken } = parsed.data;
+  const adminClient = createSupabaseAdminClient();
+
+  const ipOk = await checkRateLimit(adminClient, `forgot:ip:${ip}`, 4, 15 * 60);
+  const emOk = await checkRateLimit(adminClient, `forgot:em:${email}`, 2, 15 * 60);
+  if (!ipOk || !emOk) {
+    return res.status(429).json({ ok: false, error: GENERIC_RATE_LIMIT_ERROR });
+  }
+
+  const captcha = await verifyTurnstileCaptcha(captchaToken, ip);
+  if (!captcha.ok) {
+    return res.status(400).json({ ok: false, error: captcha.error });
+  }
+
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return res.status(503).json({ ok: false, error: SERVICE_NOT_READY_ERROR });
+  }
+
+  const siteUrl = getSiteUrl(req);
+  await supabase.auth.resetPasswordForEmail(email, {
+    redirectTo: `${siteUrl}/api/auth?action=callback&next=reset-password`
+  });
+
+  // Luôn trả thông báo chung chung dù email có trong hệ thống hay không
+  return res.status(200).json({
+    ok: true,
+    message:
+      'Nếu địa chỉ email này đã đăng ký, chúng tôi đã gửi liên kết đặt lại mật khẩu vào hộp thư của bạn.'
+  });
+}
+
+async function handlePostResetPassword(req, res, rawBody, ip) {
+  const parsed = resetPasswordSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: formatZodError(parsed.error) });
+  }
+  const { newPassword } = parsed.data;
+  const adminClient = createSupabaseAdminClient();
+
+  const ipOk = await checkRateLimit(adminClient, `resetpw:ip:${ip}`, 6, 15 * 60);
+  if (!ipOk) {
+    return res.status(429).json({ ok: false, error: GENERIC_RATE_LIMIT_ERROR });
+  }
+
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return res.status(503).json({ ok: false, error: SERVICE_NOT_READY_ERROR });
+  }
+
+  const { data: userData, error: userErr } = await supabase.auth.getUser();
+  if (userErr || !userData?.user) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Liên kết đặt lại mật khẩu đã hết hạn hoặc không hợp lệ. Vui lòng yêu cầu gửi lại email.'
+    });
+  }
+
+  if (passwordContainsIdentifier(newPassword, userData.user.email, userData.user.user_metadata?.username)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Mật khẩu mới không được chứa tên đăng nhập hoặc phần tên email của bạn.'
+    });
+  }
+
+  const leakCheck = await checkLeakedPassword(newPassword);
+  if (leakCheck.leaked) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Mật khẩu này đã từng bị lộ trên Internet. Vui lòng chọn mật khẩu khác an toàn hơn.'
+    });
+  }
+
+  const { error: updErr } = await supabase.auth.updateUser({ password: newPassword });
+  if (updErr) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Không thể cập nhật mật khẩu mới (mật khẩu mới phải khác mật khẩu cũ).'
+    });
+  }
+
+  return res.status(200).json({ ok: true, message: 'Đã đặt lại mật khẩu thành công!' });
+}
+
+async function handlePostChangePassword(req, res, rawBody, ip) {
+  const parsed = changePasswordSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: formatZodError(parsed.error) });
+  }
+  const { currentPassword, newPassword } = parsed.data;
+  const adminClient = createSupabaseAdminClient();
+
+  const ipOk = await checkRateLimit(adminClient, `chpw:ip:${ip}`, 8, 15 * 60);
+  if (!ipOk) {
+    return res.status(429).json({ ok: false, error: GENERIC_RATE_LIMIT_ERROR });
+  }
+
+  const supabase = createSupabaseSsrClient(req, res);
+  if (!supabase) {
+    return res.status(503).json({ ok: false, error: SERVICE_NOT_READY_ERROR });
+  }
+
+  const { data: userData, error: userErr } = await supabase.auth.getUser();
+  if (userErr || !userData?.user?.email) {
+    return res.status(401).json({ ok: false, error: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.' });
+  }
+
+  if (passwordContainsIdentifier(newPassword, userData.user.email, userData.user.user_metadata?.username)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Mật khẩu mới không được chứa tên đăng nhập hoặc phần tên email của bạn.'
+    });
+  }
+
+  const leakCheck = await checkLeakedPassword(newPassword);
+  if (leakCheck.leaked) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Mật khẩu mới đã từng xuất hiện trong cơ sở dữ liệu lộ mật khẩu. Vui lòng chọn mật khẩu khác.'
+    });
+  }
+
+  // Xác minh mật khẩu hiện tại trước khi đổi
+  const env = getSupabaseEnv();
+  const verifyRes = await fetch(`${env.url}/auth/v1/token?grant_type=password`, {
+    method: 'POST',
     headers: {
-      apikey: key,
-      Authorization: `Bearer ${token || key}`,
+      apikey: env.anonKey,
       'Content-Type': 'application/json'
     },
-    body: body ? JSON.stringify(body) : undefined
+    body: JSON.stringify({ email: userData.user.email, password: currentPassword })
   });
-  const data = await res.json().catch(() => ({}));
-  return { ok: res.ok, status: res.status, data };
-}
-
-async function getUserById(env, id) {
-  const r = await sb(env, `/auth/v1/admin/users/${encodeURIComponent(id)}`, { key: env.service });
-  return r.ok ? (r.data?.user || r.data) : null;
-}
-
-// Tìm user theo email: ưu tiên bảng profiles (nhanh), dự phòng quét danh sách admin.
-async function findUserByEmail(env, email, { deep = true } = {}) {
-  const target = email.toLowerCase();
-  const p = await sb(env, `/rest/v1/profiles?select=id&email=eq.${encodeURIComponent(target)}&limit=1`, { key: env.service });
-  if (p.ok && Array.isArray(p.data) && p.data[0]?.id) return getUserById(env, p.data[0].id);
-  if (p.ok && !deep) return null;
-
-  const perPage = 200;
-  for (let page = 1; page <= 50; page++) {
-    const r = await sb(env, `/auth/v1/admin/users?page=${page}&per_page=${perPage}`, { key: env.service });
-    if (!r.ok) return null;
-    const users = Array.isArray(r.data?.users) ? r.data.users : (Array.isArray(r.data) ? r.data : []);
-    const hit = users.find((u) => String(u.email || '').toLowerCase() === target);
-    if (hit) return hit;
-    if (users.length < perPage) return null;
+  if (!verifyRes.ok) {
+    return res.status(403).json({ ok: false, error: 'Mật khẩu hiện tại không chính xác.' });
   }
-  return null;
+
+  const { error: updErr } = await supabase.auth.updateUser({ password: newPassword });
+  if (updErr) {
+    return res.status(400).json({ ok: false, error: 'Không thể cập nhật mật khẩu lúc này. Vui lòng thử lại.' });
+  }
+
+  return res.status(200).json({ ok: true, message: 'Đã cập nhật mật khẩu thành công!' });
 }
 
-async function verifyPassword(env, email, password) {
-  const r = await sb(env, '/auth/v1/token?grant_type=password', {
-    method: 'POST',
-    key: env.anon,
-    body: { email, password }
-  });
-  return r.ok;
-}
-
-// ---------- Xử lý request ----------
-
-function clientIp(req) {
-  const fwd = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
-  return fwd || req.socket?.remoteAddress || 'unknown';
-}
-
-function parseBody(req) {
-  if (req.body && typeof req.body === 'object') return req.body;
-  try { return JSON.parse(req.body || '{}'); } catch { return {}; }
-}
-
-const fail = (res, status, error, extra = {}) => res.status(status).json({ ok: false, error, ...extra });
-const TOO_MANY = 'Bạn thao tác quá nhiều lần. Vui lòng đợi vài phút rồi thử lại.';
-
-async function actionCheckUsername(env, body, res) {
-  const check = validateUsername(body.username);
-  if (!check.ok) return res.status(200).json({ ok: true, available: false, reason: check.error });
-  if (!env.service) return res.status(200).json({ ok: true, available: null });
-  const user = await findUserByEmail(env, usernameToEmail(check.username), { deep: false });
-  return res.status(200).json({ ok: true, available: !user, reason: user ? 'Tên đăng nhập đã có người sử dụng.' : '' });
-}
-
-async function actionRegister(env, body, res, ip) {
-  if (body.website) return fail(res, 400, 'Yêu cầu không hợp lệ.'); // honeypot chống bot
-  if (!rateLimit(`reg:${ip}`, 5, 10 * 60 * 1000)) return fail(res, 429, TOO_MANY);
-
-  const check = validateUsername(body.username);
-  if (!check.ok) return fail(res, 400, check.error);
-  const pass = validateNewPassword(body.password, check.username);
-  if (!pass.ok) return fail(res, 400, pass.error);
-
-  // Thiếu service role key → để client tự đăng ký theo cách cũ
-  if (!env.service) return fail(res, 501, 'Máy chủ chưa có SUPABASE_SERVICE_ROLE_KEY.', { fallback: true });
-
-  const recoveryCode = generateRecoveryCode();
-  const avatar = ALLOWED_AVATARS.includes(body.avatar) ? body.avatar : '🐼';
-  const r = await sb(env, '/auth/v1/admin/users', {
-    method: 'POST',
-    key: env.service,
-    body: {
-      email: usernameToEmail(check.username),
-      password: String(body.password),
-      email_confirm: true,
-      user_metadata: {
-        username: check.username,
-        display_name: cleanDisplayName(body.displayName, check.username),
-        avatar_url: avatar
-      },
-      app_metadata: { panda_recovery: hashRecoveryCode(recoveryCode) }
+async function handlePostLogout(req, res, rawBody) {
+  const parsed = logoutSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return res.status(400).json({ ok: false, error: 'Yêu cầu đăng xuất không hợp lệ.' });
+  }
+  const scope = parsed.data.action === 'logout-all' ? 'global' : 'local';
+  const supabase = createSupabaseSsrClient(req, res);
+  if (supabase) {
+    try {
+      await supabase.auth.signOut({ scope });
+    } catch {
+      // Vẫn tiếp tục xóa cookie phía trình duyệt
     }
-  });
-
-  if (!r.ok) {
-    const msg = String(r.data?.msg || r.data?.message || r.data?.error_description || '').toLowerCase();
-    if (r.status === 422 || msg.includes('already') || r.data?.error_code === 'email_exists') {
-      return fail(res, 409, 'Tên đăng nhập này đã tồn tại. Vui lòng chọn tên đăng nhập khác.');
-    }
-    if (r.status === 401 || r.status === 403) {
-      return fail(res, 501, 'SUPABASE_SERVICE_ROLE_KEY trên máy chủ không hợp lệ.', { fallback: true });
-    }
-    return fail(res, 502, 'Không thể tạo tài khoản lúc này. Vui lòng thử lại sau.');
   }
-  return res.status(200).json({ ok: true, username: check.username, recoveryCode });
-}
-
-async function actionResetPassword(env, body, res, ip) {
-  const check = validateUsername(body.username);
-  const username = check.ok ? check.username : normalizeUsername(body.username);
-  if (!rateLimit(`rst-ip:${ip}`, 10, 15 * 60 * 1000) || !rateLimit(`rst-u:${username}`, 5, 15 * 60 * 1000)) {
-    return fail(res, 429, TOO_MANY);
-  }
-  if (!env.service) return fail(res, 501, 'Tính năng khôi phục mật khẩu chưa được bật trên máy chủ.');
-
-  const pass = validateNewPassword(body.newPassword, username);
-  if (!pass.ok) return fail(res, 400, pass.error);
-
-  const GENERIC = 'Tên đăng nhập hoặc mã khôi phục không đúng.';
-  if (!check.ok) return fail(res, 400, GENERIC);
-  const user = await findUserByEmail(env, usernameToEmail(username));
-  if (!user || !verifyRecoveryCode(body.recoveryCode, user.app_metadata?.panda_recovery)) {
-    return fail(res, 400, GENERIC);
-  }
-
-  const newCode = generateRecoveryCode(); // mã cũ hết hiệu lực ngay (dùng một lần)
-  const r = await sb(env, `/auth/v1/admin/users/${encodeURIComponent(user.id)}`, {
-    method: 'PUT',
-    key: env.service,
-    body: { password: String(body.newPassword), app_metadata: { panda_recovery: hashRecoveryCode(newCode) } }
+  clearAllSupabaseCookies(req, res);
+  return res.status(200).json({
+    ok: true,
+    scope,
+    message: scope === 'global' ? 'Đã đăng xuất khỏi tất cả thiết bị.' : 'Đã đăng xuất.'
   });
-  if (!r.ok) return fail(res, 502, 'Không thể đặt lại mật khẩu lúc này. Vui lòng thử lại sau.');
-  return res.status(200).json({ ok: true, username, recoveryCode: newCode });
-}
-
-// Tài khoản cũ tạo khi Supabase còn bật "Confirm email" sẽ bị kẹt ở lỗi "Email not confirmed".
-// Supabase chỉ trả lỗi này SAU KHI mật khẩu đã đúng → máy chủ tự kích hoạt tài khoản giúp người dùng.
-async function actionActivate(env, body, res, ip) {
-  if (!rateLimit(`act:${ip}`, 10, 15 * 60 * 1000)) return fail(res, 429, TOO_MANY);
-  if (!env.service) return fail(res, 501, 'Máy chủ chưa có SUPABASE_SERVICE_ROLE_KEY.');
-  const check = validateUsername(body.username);
-  if (!check.ok || !body.password) return fail(res, 400, 'Tên đăng nhập hoặc mật khẩu không chính xác.');
-  const email = usernameToEmail(check.username);
-
-  const t = await sb(env, '/auth/v1/token?grant_type=password', {
-    method: 'POST', key: env.anon, body: { email, password: String(body.password) }
-  });
-  if (t.ok) return res.status(200).json({ ok: true, activated: false });
-  const msg = String(t.data?.msg || t.data?.message || t.data?.error_description || t.data?.error_code || '').toLowerCase();
-  if (!msg.includes('not confirmed') && !msg.includes('not_confirmed')) {
-    return fail(res, 400, 'Tên đăng nhập hoặc mật khẩu không chính xác.');
-  }
-  const user = await findUserByEmail(env, email);
-  if (!user) return fail(res, 400, 'Tên đăng nhập hoặc mật khẩu không chính xác.');
-  const r = await sb(env, `/auth/v1/admin/users/${encodeURIComponent(user.id)}`, {
-    method: 'PUT', key: env.service, body: { email_confirm: true }
-  });
-  if (!r.ok) return fail(res, 502, 'Không thể kích hoạt tài khoản lúc này.');
-  return res.status(200).json({ ok: true, activated: true });
-}
-
-async function actionNewRecoveryCode(env, body, res, ip, token) {
-  if (!token) return fail(res, 401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
-  if (!rateLimit(`rec:${ip}`, 10, 15 * 60 * 1000)) return fail(res, 429, TOO_MANY);
-  if (!env.service) return fail(res, 501, 'Tính năng mã khôi phục chưa được bật trên máy chủ.');
-
-  const me = await sb(env, '/auth/v1/user', { key: env.anon, token });
-  if (!me.ok || !me.data?.id) return fail(res, 401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
-  if (!body.password || !(await verifyPassword(env, me.data.email, body.password))) {
-    return fail(res, 403, 'Mật khẩu hiện tại không chính xác.');
-  }
-
-  const code = generateRecoveryCode();
-  const r = await sb(env, `/auth/v1/admin/users/${encodeURIComponent(me.data.id)}`, {
-    method: 'PUT',
-    key: env.service,
-    body: { app_metadata: { panda_recovery: hashRecoveryCode(code) } }
-  });
-  if (!r.ok) return fail(res, 502, 'Không thể tạo mã khôi phục lúc này.');
-  return res.status(200).json({ ok: true, recoveryCode: code });
 }
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store, max-age=0');
-  if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
-
-  const env = getEnv();
-  if (!env.url || !env.anon) {
-    return fail(res, 501, 'Máy chủ chưa cấu hình SUPABASE_URL / SUPABASE_ANON_KEY.', { fallback: true });
-  }
-
-  const body = parseBody(req);
-  const ip = clientIp(req);
-  const token = String(req.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  const ip = getClientIp(req);
 
   try {
-    switch (body.action) {
-      case 'check-username': return await actionCheckUsername(env, body, res);
-      case 'register': return await actionRegister(env, body, res, ip);
-      case 'reset-password': return await actionResetPassword(env, body, res, ip);
-      case 'activate': return await actionActivate(env, body, res, ip);
-      case 'new-recovery-code': return await actionNewRecoveryCode(env, body, res, ip, token);
-      default: return fail(res, 400, 'Action không hợp lệ.');
+    if (req.method === 'GET') {
+      const query = getQueryParams(req);
+      const action = String(query.action || 'session');
+      if (action === 'session') return await handleGetSession(req, res);
+      if (action === 'oauth') return await handleGetOAuthStart(req, res, query, ip);
+      if (action === 'callback') return await handleGetCallback(req, res, query);
+      return res.status(400).json({ ok: false, error: 'Action GET không hợp lệ.' });
+    }
+
+    if (req.method !== 'POST') {
+      return res.status(405).json({ ok: false, error: 'Phương thức không được phép.' });
+    }
+
+    const csrf = verifyCsrfOrigin(req);
+    if (!csrf.ok) {
+      return res.status(403).json({ ok: false, error: csrf.error });
+    }
+
+    const bodyCheck = parseJsonBody(req, 32 * 1024);
+    if (!bodyCheck.ok) {
+      return res.status(bodyCheck.status).json({ ok: false, error: bodyCheck.error });
+    }
+    const rawBody = bodyCheck.data;
+
+    switch (rawBody?.action) {
+      case 'register':
+        return await handlePostRegister(req, res, rawBody, ip);
+      case 'login':
+        return await handlePostLogin(req, res, rawBody, ip);
+      case 'forgot-password':
+        return await handlePostForgotPassword(req, res, rawBody, ip);
+      case 'reset-password':
+        return await handlePostResetPassword(req, res, rawBody, ip);
+      case 'change-password':
+        return await handlePostChangePassword(req, res, rawBody, ip);
+      case 'logout':
+      case 'logout-all':
+        return await handlePostLogout(req, res, rawBody);
+      default:
+        return res.status(400).json({ ok: false, error: 'Thao tác xác thực không hợp lệ.' });
     }
   } catch {
-    return fail(res, 500, 'Lỗi hệ thống xác thực. Vui lòng thử lại sau.');
+    return res.status(500).json({
+      ok: false,
+      error: 'Hệ thống đang bận xử lý. Vui lòng thử lại sau giây lát.'
+    });
   }
 }
