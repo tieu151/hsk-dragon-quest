@@ -1,10 +1,18 @@
+// Kiểm thử Giai đoạn 1 (Client & Store):
+// - Xóa tự động mật khẩu lưu dạng thường cũ trong localStorage (panda_hsk_auth_vault_v2)
+// - Hàm nhập tiến độ cũ chạy MỘT LẦN, có validate, KHÔNG ghi đè nếu tài khoản đã có tiến độ
+// - Sư Phụ AI & Kho từ vựng HSK 1–9 hoạt động đầy đủ
+
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Gia lap moi truong trinh duyet (window, localStorage, navigator, fetch)
 const memStorage = new Map();
 globalThis.localStorage = {
+  get length() {
+    return memStorage.size;
+  },
+  key: (i) => Array.from(memStorage.keys())[i] ?? null,
   getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
   setItem: (k, v) => memStorage.set(String(k), String(v)),
   removeItem: (k) => memStorage.delete(String(k)),
@@ -14,48 +22,60 @@ globalThis.window = {
   localStorage: globalThis.localStorage,
   addEventListener: () => {}
 };
-// Node >= 21 co san globalThis.navigator chi-doc → ghi de bang defineProperty
-Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, writable: true, configurable: true });
+Object.defineProperty(globalThis, 'navigator', {
+  value: { onLine: true },
+  writable: true,
+  configurable: true
+});
 
-import configHandler from '../api/config.js';
-import chatHandler from '../api/chat.js';
-import {
-  getSupabase,
-  getSupabaseConnectionStatus,
-  validateUsername,
-  usernameToInternalEmail,
-  authLogin,
-  authRegister,
-  authSocialSignIn,
-  getSavedSocialProfiles,
-  authResetPassword,
-  authChangePassword,
-  adminListUsers,
-  adminCreateUser,
-  adminUpdateUser,
-  adminDeleteUser
-} from '../js/services/supabase-client.js';
-import { store } from '../js/storage/db.js';
-import { dataLoader } from '../js/data/loader.js';
-import { computeVocabSummary, countWordsByLevel } from '../js/data/vocab-stats.js';
+// Giả lập dữ liệu mật khẩu dạng thường nguy hiểm từ phiên bản cũ còn sót trên máy
+globalThis.localStorage.setItem(
+  'panda_hsk_auth_vault_v2',
+  JSON.stringify({ olduser: { passwordPlain: 'OldLeakyPass123' } })
+);
+globalThis.localStorage.setItem('panda_hsk_active_session_v2', '{"username":"olduser"}');
+globalThis.localStorage.setItem('panda_hsk_cloud_cache_v1_uid_old', '{"profile":{"xp":999}}');
 
-globalThis.fetch = async (url) => {
+let cloudProgressMock = {
+  profile: { display_name: 'Chợ Tiêu', avatar_url: '🐉', current_hsk_level: 1, migrated_from_local: false },
+  progress: { xp: 0, coins: 0, current_streak: 0, longest_streak: 0 },
+  vocab: [],
+  customDecks: [],
+  exams: [],
+  badges: [],
+  dailyStats: []
+};
+let importLegacyCalls = 0;
+
+globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
-  if (u.includes('/api/config')) {
-    let statusCode = 200;
-    let payload = {};
-    const req = { method: 'GET' };
-    const res = {
-      setHeader: () => {},
-      status: (c) => { statusCode = c; return res; },
-      json: (obj) => { payload = obj; return res; }
-    };
-    configHandler(req, res);
-    return {
-      ok: statusCode >= 200 && statusCode < 300,
-      status: statusCode,
-      json: async () => payload
-    };
+  if (u.includes('/api/progress')) {
+    if ((init.method || 'GET').toUpperCase() === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, ...cloudProgressMock })
+      };
+    }
+    const body = JSON.parse(init.body || '{}');
+    if (body.action === 'import-legacy') {
+      importLegacyCalls += 1;
+      if (cloudProgressMock.progress.xp > 0 || cloudProgressMock.profile.migrated_from_local) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: false, skipped: true, error: 'Không ghi đè dữ liệu đã có' })
+        };
+      }
+      cloudProgressMock.profile.migrated_from_local = true;
+      cloudProgressMock.progress.xp = body.legacyState.profile.xp;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { ok: true, migrated_words: 1 } })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
   }
   if (u.includes('/data/')) {
     const cleanRel = u.replace(/^\.\//, '');
@@ -69,140 +89,77 @@ globalThis.fetch = async (url) => {
   return { ok: false, status: 404, json: async () => ({}) };
 };
 
-// Kich ban (f): Xoa het bien moi truong -> Built-in Zero-Config Auth Vault tu dong hoat dong hoan chinh
-delete process.env.SUPABASE_URL;
-delete process.env.SUPABASE_ANON_KEY;
-const sbMissing = await getSupabase(true);
-assert.equal(sbMissing, null);
-const statusMissing = getSupabaseConnectionStatus();
-assert.deepEqual(statusMissing.missingEnv, ['SUPABASE_URL', 'SUPABASE_ANON_KEY']);
-assert.equal(statusMissing.mode, 'vault');
+const { purgeInsecureLegacyAuthKeys, validateNewPassword, validateEmail } = await import(
+  '../js/services/supabase-client.js'
+);
+const { store } = await import('../js/storage/db.js');
+const { dataLoader } = await import('../js/data/loader.js');
+const { countWordsByLevel } = await import('../js/data/vocab-stats.js');
+const { default: chatHandler } = await import('../api/chat.js');
 
-const loginBeforeReg = await authLogin({ username: 'tieu1710', password: 'Password123' });
-assert.equal(loginBeforeReg.ok, false);
+// 1. Chứng minh toàn bộ khóa mật khẩu cũ không an toàn đã bị xóa sạch ngay khi khởi động
+purgeInsecureLegacyAuthKeys();
+assert.equal(globalThis.localStorage.getItem('panda_hsk_auth_vault_v2'), null, 'Phải xóa sạch kho mật khẩu cũ');
+assert.equal(globalThis.localStorage.getItem('panda_hsk_active_session_v2'), null);
+assert.equal(globalThis.localStorage.getItem('panda_hsk_cloud_cache_v1_uid_old'), null);
 
-const vaultReg = await authRegister({ username: 'tieu1710', password: 'Password123', displayName: 'Lê Tiêu', avatar: '🐉' });
-assert.equal(vaultReg.ok, true, 'Dang ky Zero-Config Vault phai thanh cong ngay ca khi chua co SUPABASE_URL');
-assert.ok(vaultReg.recoveryCode && vaultReg.recoveryCode.length === 19, 'Phai cap ma khoi phuc 16 ky tu');
+// 2. Kiểm tra client validation (mật khẩu >= 10 ký tự & email chuẩn)
+assert.equal(validateEmail('tieule2k5@gmail.com').ok, true);
+assert.equal(validateEmail('not-an-email').ok, false);
+assert.equal(validateNewPassword('Short1234').ok, false, '9 ký tự phải bị từ chối');
+assert.equal(validateNewPassword('StrongPass10').ok, true, '12 ký tự có chữ + số hợp lệ');
 
-const vaultLoginOk = await authLogin({ username: 'tieu1710', password: 'Password123' });
-assert.equal(vaultLoginOk.ok, true);
-assert.equal(vaultLoginOk.user.user_metadata.username, 'tieu1710');
+// 3. Kiểm tra hàm nhập tiến độ cũ 1 lần (Mục 1.5):
+// - Khi tài khoản mới chưa có tiến độ -> phát hiện & cho nhập 1 lần
+globalThis.localStorage.setItem(
+  'panda_hsk_guest_state_v1',
+  JSON.stringify({
+    profile: { xp: 240, coins: 30, activeWorld: 2 },
+    srs: { '你好': { streak: 3, reviews: 3 } },
+    customDecks: [{ id: 'd1', title: '<b>Bộ thẻ</b>', words: [{ hanzi: '学习', pinyin: 'xuéxí', meaning: 'học tập' }] }]
+  })
+);
 
-const vaultResetOk = await authResetPassword({
-  username: 'tieu1710',
-  recoveryCode: vaultReg.recoveryCode,
-  newPassword: 'NewPass2026'
+await store.bindUser({ id: 'uid-real-1', email: 'tieule2k5+chotieu@gmail.com', username: 'chotieu' });
+const pending = store.detectPendingLocalProgress();
+assert.ok(Array.isArray(pending) && pending.length === 1, 'Phải phát hiện tiến độ khách hợp lệ');
+assert.equal(pending[0].state.customDecks[0].title, 'bBộ thẻ/b', 'Đã lọc ký tự HTML nguy hiểm khi validate');
+
+const imp1 = await store.importLegacyProgressOnce(pending[0]);
+assert.equal(imp1.ok, true);
+assert.equal(importLegacyCalls, 1);
+assert.equal(store.state.profile.xp, 240);
+
+// Gọi lại lần 2 -> không còn hiện đề xuất nhập nữa (chỉ chạy MỘT LẦN)
+assert.equal(store.detectPendingLocalProgress(), null, 'Chỉ được phép chạy nhập tiến độ cũ đúng 1 lần!');
+
+// Nếu tài khoản đã có tiến độ sẵn trên mây -> tuyệt đối không cho ghi đè!
+globalThis.localStorage.setItem(
+  'panda_hsk_guest_state_v1',
+  JSON.stringify({ profile: { xp: 999 }, srs: { '谢谢': { streak: 4, reviews: 4 } } })
+);
+const impBlocked = await store.importLegacyProgressOnce({
+  source: 'guest',
+  state: { profile: { xp: 999 }, srs: { '谢谢': { streak: 4, reviews: 4 } } }
 });
-assert.equal(vaultResetOk.ok, true);
-assert.notEqual(vaultResetOk.recoveryCode, vaultReg.recoveryCode);
+assert.equal(impBlocked.ok, false, 'Không được ghi đè khi tài khoản đã có tiến độ!');
+assert.equal(impBlocked.skipped, true);
 
-const vaultChangeOk = await authChangePassword('NewPass2026', 'Panda2026ok');
-assert.equal(vaultChangeOk.ok, true);
-
-const googleSign = await authSocialSignIn({ provider: 'google', email: 'letieu.hsk@gmail.com', displayName: 'Lê Tiêu Google' });
-assert.equal(googleSign.ok, true, 'Dang nhap 1 cham Google Zero-Config phai thanh cong');
-assert.equal(googleSign.user.user_metadata.social_provider, 'google');
-const fbSign = await authSocialSignIn({ provider: 'facebook', email: 'tieu.fb@facebook.com', displayName: 'Lê Tiêu FB' });
-assert.equal(fbSign.ok, true, 'Dang nhap 1 cham Facebook Zero-Config phai thanh cong');
-assert.ok(getSavedSocialProfiles('google').length >= 1);
-assert.ok(getSavedSocialProfiles('facebook').length >= 1);
-
-// Kiem tra Admin User Management CRUD (Them, Sua, Doi mat khau, Xem danh sach, Xoa)
-const admAdd = adminCreateUser({
-  username: 'hocvien_vip',
-  password: 'VipPass123',
-  displayName: 'Học Viên VIP',
-  avatar: '🦁',
-  activeWorld: 5,
-  xp: 850,
-  coins: 120
-});
-assert.equal(admAdd.ok, true, 'Admin tao tai khoan moi phai thanh cong');
-let allAdmUsers = adminListUsers();
-const foundVip = allAdmUsers.find((u) => u.username === 'hocvien_vip');
-assert.ok(foundVip, 'Danh sach Admin phai co tai khoan vua tao');
-assert.equal(foundVip.passwordPlain, 'VipPass123');
-assert.equal(foundVip.xp, 850);
-
-const admEdit = adminUpdateUser('hocvien_vip', {
-  newUsername: 'hocvien_pro',
-  newPassword: 'ProPass999',
-  displayName: 'Học Viên PRO',
-  xp: 1200
-});
-assert.equal(admEdit.ok, true, 'Admin sua tai khoan va doi mat khau phai thanh cong');
-const loginPro = await authLogin({ username: 'hocvien_pro', password: 'ProPass999' });
-assert.equal(loginPro.ok, true, 'Dang nhap bang username va mat khau moi do Admin doi phai thanh cong');
-
-const admDel = adminDeleteUser('hocvien_pro');
-assert.equal(admDel.ok, true, 'Admin xoa tai khoan phai thanh cong');
-assert.equal(adminListUsers().some((u) => u.username === 'hocvien_pro'), false);
-
-// Kiem tra Su Phu AI Panda (api/chat.js) luon tra loi chinh xac ngay ca khi khong co GEMINI_API_KEY
-delete process.env.GEMINI_API_KEY;
+// 4. Kiểm tra Sư Phụ AI và Kho từ vựng HSK 1–9 vẫn hoạt động hoàn hảo
 let chatPayload = {};
 await chatHandler(
-  { method: 'POST', headers: { 'x-panda-user': 'tieu1710' }, body: { message: 'chào trong tiếng trung là gì ?' } },
+  { method: 'POST', headers: { 'x-panda-user': 'chotieu' }, body: { message: 'chào trong tiếng trung là gì ?' } },
   {
     setHeader: () => {},
     status: () => ({ json: (o) => { chatPayload = o; } })
   }
 );
-assert.ok(chatPayload.reply && chatPayload.reply.includes('你好'), 'Su Phu AI phai tra loi chi tiet cau hoi chao tieng Trung');
-assert.equal(chatPayload.reply.includes('Sư Phụ AI đang bận'), false);
+assert.ok(chatPayload.reply && chatPayload.reply.includes('你好'));
 
-// Kich ban (a), (b), (c): Validate dau vao & anh xa username -> email noi bo
-assert.equal(validateUsername('ab').ok, false);
-assert.equal(validateUsername('tieu1710').ok, true);
-assert.equal(usernameToInternalEmail('tieu1710'), 'tieu1710@pandahsk.app');
-
-process.env.SUPABASE_URL = '  https://demo.supabase.co  ';
-process.env.SUPABASE_ANON_KEY = '  anon_public_demo  ';
-process.env.SUPABASE_SERVICE_ROLE_KEY = 'secret_should_never_expose';
-
-const shortPassRes = await authRegister({ username: 'tieu1710', password: '123', displayName: 'Le Tieu' });
-assert.equal(shortPassRes.ok, false);
-assert.ok(shortPassRes.error.includes('8 ký tự'));
-
-// Kiem tra /api/config khong bao gio lo SERVICE_ROLE_KEY va da trim()
-const cfgRes = await (await fetch('./api/config')).json();
-assert.equal(cfgRes.supabaseUrl, 'https://demo.supabase.co');
-assert.equal(cfgRes.supabaseAnonKey, 'anon_public_demo');
-assert.equal('supabaseServiceRoleKey' in cfgRes, false);
-
-// Kich ban (g) & (h): Hoc o Che do Khach khi offline -> luu localStorage -> dang nhap & dong bo
-globalThis.navigator.onLine = false;
-store.state.srs['你好'] = { streak: 3, reviews: 3, lastReview: '2026-11-24' };
-store.state.profile.xp = 150;
-store.state.profile.coins = 30;
-store.save();
-assert.equal(store.syncStatus, 'guest');
-
-// Gia lap nguoi dung dang nhap sau khi hoc o Che do Khach
-store.user = {
-  id: 'uid-test-1710',
-  email: 'tieu1710@pandahsk.app',
-  user_metadata: { username: 'tieu1710', display_name: 'Lê Tiêu' }
-};
-store.currentUsername = 'tieu1710';
-store.state.srs = {};
-store.state.profile.xp = 0;
-
-const pending = store.detectPendingLocalProgress();
-assert.ok(Array.isArray(pending) && pending.length >= 1);
-assert.equal(pending[0].source, 'guest');
-assert.equal(pending[0].wordCount, 1);
-assert.equal(pending[0].xp, 150);
-
-// Kiem tra du lieu tu vung HSK 1-9
 const words = await dataLoader.init(true);
-assert.ok(words.length > 100, `Expected > 100 words, got ${words.length}`);
+assert.ok(words.length > 10000, `Kho từ HSK 1-9 phải đầy đủ, hiện có ${words.length} từ`);
 for (let lv = 1; lv <= 9; lv++) {
-  assert.ok(countWordsByLevel(words, lv) > 0, `HSK ${lv} khong duoc rong`);
+  assert.ok(countWordsByLevel(words, lv) > 0, `HSK ${lv} không được rỗng`);
 }
-const summary = computeVocabSummary(words, { '爱': { streak: 3 } });
-assert.equal(summary.total, words.length);
-assert.equal(summary.mastered, 1);
 
-console.log(`ALL STEP 3 CHECKS PASSED! (${words.length} tu vung HSK 1-9 san sang)`);
+console.log(`✅ ALL CLIENT SECURITY, 1-TIME LEGACY IMPORT & VOCAB CHECKS PASSED! (${words.length} words)`);

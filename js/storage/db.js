@@ -1,9 +1,10 @@
-import { getSupabase, extractUsernameFromUser } from '../services/supabase-client.js';
+// HSK Dragon Quest — Cloud Store (Đồng bộ qua /api/progress với Cookie httpOnly + RLS)
+import { extractUsernameFromUser, purgeInsecureLegacyAuthKeys } from '../services/supabase-client.js';
+import { validateLegacyStateClient } from '../validation/client-schemas.js';
 
-const CACHE_PREFIX = 'panda_hsk_cloud_cache_v1_';
 const GUEST_STORAGE_KEY = 'panda_hsk_guest_state_v1';
 const LEGACY_ACCOUNTS_KEY = 'panda_hsk_accounts_v1';
-const MIGRATION_DONE_KEY = 'panda_hsk_migrated_flag_v1';
+const MIGRATION_DONE_PREFIX = 'hsk_dq_legacy_imported_v2_';
 
 function createDefaultState(name = 'Khách', avatar = '🐼') {
   return {
@@ -20,19 +21,23 @@ function createDefaultState(name = 'Khách', avatar = '🐼') {
       hideOnLeaderboard: false,
       dailyGoalMinutes: 15
     },
+    dailyGoal: { targetWords: 15 },
+    reminder: { enabled: false, time: '20:00', email: '' },
     srs: {},
     customDecks: [],
     examHistory: [],
     inProgressExam: null,
     badges: [],
     dailyStats: [],
+    watchedVideos: [],
+    arenaStats: { bestScore: 0, wins: 0, badges: [] },
     settings: { theme: 'light' },
     errorReports: []
   };
 }
 
 function safeReadLocal(key) {
-  if (typeof window === 'undefined') return null;
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(key);
     return raw ? JSON.parse(raw) : null;
@@ -42,31 +47,31 @@ function safeReadLocal(key) {
 }
 
 function safeWriteLocal(key, value) {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {}
 }
 
 function safeRemoveLocal(key) {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
   try {
     window.localStorage.removeItem(key);
   } catch {}
 }
 
-function hasMeaningfulProgress(st) {
+export function hasMeaningfulProgress(st) {
   if (!st || typeof st !== 'object') return false;
   const wordCount = Object.keys(st.srs || {}).length;
   const xp = Number(st.profile?.xp || 0);
   const coins = Number(st.profile?.coins || 0);
   const decks = Array.isArray(st.customDecks) ? st.customDecks.length : 0;
-  const exams = Array.isArray(st.examHistory) ? st.examHistory.length : 0;
-  return wordCount > 0 || xp > 0 || coins > 0 || decks > 0 || exams > 0;
+  return wordCount > 0 || xp > 0 || coins > 0 || decks > 0;
 }
 
 class CloudStore {
   constructor() {
+    purgeInsecureLegacyAuthKeys();
     this.user = null;
     this.currentUsername = null;
     this.state = this.loadGuestState();
@@ -77,7 +82,7 @@ class CloudStore {
     this.saveTimer = null;
     this.pendingSync = false;
 
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', () => {
         if (!this.user) {
           this.setSyncStatus('guest');
@@ -94,12 +99,14 @@ class CloudStore {
 
   loadGuestState() {
     const saved = safeReadLocal(GUEST_STORAGE_KEY);
-    if (!saved || typeof saved !== 'object') return createDefaultState('Khách', '🐼');
     const base = createDefaultState('Khách', '🐼');
+    if (!saved || typeof saved !== 'object') return base;
     return {
       ...base,
       ...saved,
       profile: { ...base.profile, ...(saved.profile || {}), name: 'Khách' },
+      dailyGoal: { ...base.dailyGoal, ...(saved.dailyGoal || {}) },
+      reminder: { ...base.reminder, ...(saved.reminder || {}) },
       settings: { ...base.settings, ...(saved.settings || {}) }
     };
   }
@@ -112,6 +119,10 @@ class CloudStore {
     safeRemoveLocal(GUEST_STORAGE_KEY);
   }
 
+  clearUserLocalCache() {
+    purgeInsecureLegacyAuthKeys();
+  }
+
   onSyncStatus(fn) {
     this.syncListeners.add(fn);
     fn(this.syncStatus);
@@ -121,28 +132,10 @@ class CloudStore {
   setSyncStatus(status) {
     this.syncStatus = status;
     this.syncListeners.forEach((fn) => {
-      try { fn(status); } catch {}
+      try {
+        fn(status);
+      } catch {}
     });
-  }
-
-  getCacheKey(uid) {
-    return `${CACHE_PREFIX}${uid}`;
-  }
-
-  saveLocalCache() {
-    if (!this.user) {
-      this.saveGuestState();
-      return;
-    }
-    safeWriteLocal(this.getCacheKey(this.user.id), this.state);
-  }
-
-  loadLocalCache(uid) {
-    return safeReadLocal(this.getCacheKey(uid));
-  }
-
-  clearUserLocalCache(uid) {
-    if (uid) safeRemoveLocal(this.getCacheKey(uid));
   }
 
   async bindUser(user) {
@@ -156,87 +149,89 @@ class CloudStore {
       return;
     }
     this.currentUsername = extractUsernameFromUser(user);
-    const metaName = user.user_metadata?.display_name || this.currentUsername;
-    const metaAvatar = user.user_metadata?.avatar_url || '🐼';
-    const cached = this.loadLocalCache(user.id);
-    this.state = cached
-      ? { ...createDefaultState(metaName, metaAvatar), ...cached }
-      : createDefaultState(metaName, metaAvatar);
+    const metaName = user.displayName || user.user_metadata?.display_name || this.currentUsername;
+    const metaAvatar = user.avatar || user.user_metadata?.avatar_url || '🐼';
+    this.state = createDefaultState(metaName, metaAvatar);
     await this.loadFromCloud();
+  }
+
+  hasCloudProgress() {
+    if (!this.user) return false;
+    return (
+      Boolean(this.user.migratedFromLocal) ||
+      Number(this.state.profile?.xp || 0) > 0 ||
+      Object.keys(this.state.srs || {}).length > 0 ||
+      (this.state.examHistory || []).length > 0
+    );
   }
 
   async loadFromCloud() {
     if (!this.user) return;
-    const sb = await getSupabase();
-    if (!sb) {
-      this.saveLocalCache();
-      this.setSyncStatus('saved');
-      return;
-    }
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.setSyncStatus('offline');
       return;
     }
 
     this.setSyncStatus('syncing');
-    const uid = this.user.id;
     try {
-      const [profRes, progRes, vocabRes, decksRes, examsRes, badgesRes, statsRes] = await Promise.all([
-        sb.from('profiles').select('*').eq('id', uid).maybeSingle(),
-        sb.from('user_progress').select('*').eq('user_id', uid).maybeSingle(),
-        sb.from('vocab_progress').select('*').eq('user_id', uid),
-        sb.from('custom_decks').select('*').eq('user_id', uid).order('created_at', { ascending: false }),
-        sb.from('exam_attempts').select('*').eq('user_id', uid).order('created_at', { ascending: false }),
-        sb.from('user_badges').select('badge_code, awarded_at, badges(name, icon, description)').eq('user_id', uid),
-        sb.from('daily_stats').select('*').eq('user_id', uid).order('stat_date', { ascending: false }).limit(30)
-      ]);
-
-      if (profRes.data) {
-        this.state.profile.name = profRes.data.display_name || this.state.profile.name;
-        this.state.profile.avatar = profRes.data.avatar_url || this.state.profile.avatar;
-        this.state.profile.activeWorld = profRes.data.current_hsk_level || 1;
-        this.state.profile.hideOnLeaderboard = Boolean(profRes.data.hide_on_leaderboard);
-        this.state.settings.theme = profRes.data.theme || 'light';
+      const res = await fetch('./api/progress', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (!res.ok) {
+        this.setSyncStatus('error');
+        return;
       }
-      if (progRes.data) {
-        this.state.profile.xp = Number(progRes.data.xp || 0);
-        this.state.profile.coins = Number(progRes.data.coins || 0);
-        this.state.profile.streak = Number(progRes.data.current_streak || 0);
-        this.state.profile.longestStreak = Number(progRes.data.longest_streak || 0);
-        this.state.profile.lastStudyDate = progRes.data.last_study_date || null;
+      const data = await res.json();
+      if (!data?.ok) {
+        this.setSyncStatus('error');
+        return;
+      }
+
+      if (data.profile) {
+        this.state.profile.name = data.profile.display_name || this.state.profile.name;
+        this.state.profile.avatar = data.profile.avatar_url || this.state.profile.avatar;
+        this.state.profile.activeWorld = Number(data.profile.current_hsk_level || 1);
+        this.state.profile.hideOnLeaderboard = Boolean(data.profile.hide_on_leaderboard);
+        this.state.profile.dailyGoalMinutes = Number(data.profile.daily_goal_minutes || 15);
+        this.state.settings.theme = data.profile.theme || 'light';
+        this.user.migratedFromLocal = Boolean(data.profile.migrated_from_local);
+      }
+
+      if (data.progress) {
+        this.state.profile.xp = Number(data.progress.xp || 0);
+        this.state.profile.coins = Number(data.progress.coins || 0);
+        this.state.profile.streak = Number(data.progress.current_streak || 0);
+        this.state.profile.longestStreak = Number(data.progress.longest_streak || 0);
+        this.state.profile.lastStudyDate = data.progress.last_study_date || null;
       }
 
       const cloudSrs = {};
-      if (Array.isArray(vocabRes.data)) {
-        vocabRes.data.forEach((row) => {
+      if (Array.isArray(data.vocab)) {
+        data.vocab.forEach((row) => {
           cloudSrs[row.word_id] = {
-            streak: row.srs_streak || 0,
-            reviews: (row.correct_count || 0) + (row.wrong_count || 0),
-            lastReview: row.last_reviewed_at ? row.last_reviewed_at.slice(0, 10) : null,
+            streak: Number(row.srs_streak || 0),
+            reviews: Number(row.correct_count || 0) + Number(row.wrong_count || 0),
+            lastReview: row.last_reviewed_at ? String(row.last_reviewed_at).slice(0, 10) : null,
             status: row.status
           };
         });
       }
-      Object.entries(this.state.srs || {}).forEach(([hz, localRec]) => {
-        const cRec = cloudSrs[hz];
-        if (!cRec || (localRec.streak || 0) > (cRec.streak || 0)) {
-          cloudSrs[hz] = localRec;
-          this.dirtyWords.add(hz);
-        }
-      });
       this.state.srs = cloudSrs;
 
-      if (Array.isArray(decksRes.data)) {
-        this.state.customDecks = decksRes.data.map((d) => ({
+      if (Array.isArray(data.customDecks)) {
+        this.state.customDecks = data.customDecks.map((d) => ({
           id: d.client_deck_id || d.id,
           dbId: d.id,
           title: d.title,
           words: Array.isArray(d.words) ? d.words : []
         }));
       }
-      if (Array.isArray(examsRes.data)) {
-        const submitted = examsRes.data.filter((e) => e.status === 'submitted');
-        const draft = examsRes.data.find((e) => e.status === 'in_progress' && e.draft_state);
+
+      if (Array.isArray(data.exams)) {
+        const submitted = data.exams.filter((e) => e.status === 'submitted');
+        const draft = data.exams.find((e) => e.status === 'in_progress' && e.draft_state);
         this.state.examHistory = submitted.map((e) => ({
           level: e.hsk_level,
           examId: e.exam_code,
@@ -247,8 +242,9 @@ class CloudStore {
         }));
         if (draft?.draft_state) this.state.inProgressExam = draft.draft_state;
       }
-      if (Array.isArray(badgesRes.data)) this.state.badges = badgesRes.data;
-      if (Array.isArray(statsRes.data)) this.state.dailyStats = statsRes.data;
+
+      if (Array.isArray(data.badges)) this.state.badges = data.badges;
+      if (Array.isArray(data.dailyStats)) this.state.dailyStats = data.dailyStats;
 
       this.lastSyncedSnapshot = {
         xp: this.state.profile.xp,
@@ -256,9 +252,7 @@ class CloudStore {
         examCount: this.state.examHistory.length,
         reportCount: (this.state.errorReports || []).length
       };
-      this.saveLocalCache();
       this.setSyncStatus('saved');
-      if (this.dirtyWords.size > 0) this.flushToCloud();
     } catch {
       this.setSyncStatus('error');
     }
@@ -270,229 +264,237 @@ class CloudStore {
       this.setSyncStatus('guest');
       return;
     }
-    Object.keys(this.state.srs || {}).forEach((hz) => this.dirtyWords.add(hz));
-    this.saveLocalCache();
     this.pendingSync = true;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.setSyncStatus('offline');
       return;
     }
     this.setSyncStatus('syncing');
     clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => this.flushToCloud(), 1000);
+    this.saveTimer = setTimeout(() => this.flushToCloud(), 800);
   }
 
   async flushToCloud() {
     if (!this.user) return;
-    const sb = await getSupabase();
-    if (!sb) {
-      this.pendingSync = false;
-      this.saveLocalCache();
-      this.setSyncStatus('saved');
-      return;
-    }
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       this.setSyncStatus('offline');
       return;
     }
 
-    const uid = this.user.id;
     this.setSyncStatus('syncing');
     try {
-      await sb.from('profiles').update({
-        display_name: String(this.state.profile.name || this.currentUsername).slice(0, 60),
-        avatar_url: this.state.profile.avatar || '🐼',
-        current_hsk_level: Number(this.state.profile.activeWorld || 1),
-        hide_on_leaderboard: Boolean(this.state.profile.hideOnLeaderboard),
-        theme: this.state.settings.theme || 'light'
-      }).eq('id', uid);
+      const xpDelta = Math.max(0, Math.min(150, (this.state.profile.xp || 0) - (this.lastSyncedSnapshot.xp || 0)));
+      const coinsDelta = Math.max(0, Math.min(60, (this.state.profile.coins || 0) - (this.lastSyncedSnapshot.coins || 0)));
 
-      const xpDelta = Math.max(0, (this.state.profile.xp || 0) - (this.lastSyncedSnapshot.xp || 0));
-      const coinsDelta = Math.max(0, (this.state.profile.coins || 0) - (this.lastSyncedSnapshot.coins || 0));
-      if (xpDelta > 0 || coinsDelta > 0) {
-        const { data: progRow } = await sb.rpc('rpc_record_study_reward', {
-          p_xp_delta: Math.min(xpDelta, 500),
-          p_coins_delta: Math.min(coinsDelta, 200),
-          p_study_minutes: 1,
-          p_words_learned: 0,
-          p_words_reviewed: this.dirtyWords.size
-        });
-        if (progRow) {
-          this.state.profile.xp = Number(progRow.xp || this.state.profile.xp);
-          this.state.profile.coins = Number(progRow.coins || this.state.profile.coins);
-          this.state.profile.streak = Number(progRow.current_streak || this.state.profile.streak);
-        }
-        this.lastSyncedSnapshot.xp = this.state.profile.xp;
-        this.lastSyncedSnapshot.coins = this.state.profile.coins;
-      }
-
-      if (this.dirtyWords.size > 0) {
-        const batch = Array.from(this.dirtyWords).slice(0, 200).map((hz) => {
+      const vocabBatch = Array.from(this.dirtyWords)
+        .slice(0, 200)
+        .map((hz) => {
           const rec = this.state.srs[hz] || { streak: 0, reviews: 1 };
-          const streak = Number(rec.streak || 0);
           return {
-            user_id: uid,
             word_id: hz,
-            status: streak >= 3 ? 'mastered' : 'learning',
-            correct_count: streak,
-            wrong_count: Math.max(0, Number(rec.reviews || 1) - streak),
-            srs_streak: streak,
-            srs_interval_days: streak >= 3 ? 7 : 1,
-            last_reviewed_at: new Date().toISOString()
+            streak: Math.max(0, Number(rec.streak || 0)),
+            reviews: Math.max(1, Number(rec.reviews || 1))
           };
         });
-        const { error: vocabErr } = await sb.from('vocab_progress').upsert(batch, { onConflict: 'user_id,word_id' });
-        if (!vocabErr) batch.forEach((b) => this.dirtyWords.delete(b.word_id));
-      }
-
-      if (Array.isArray(this.state.customDecks) && this.state.customDecks.length > 0) {
-        const deckRows = this.state.customDecks.map((d) => ({
-          user_id: uid,
-          client_deck_id: String(d.id),
-          title: String(d.title || 'Bộ thẻ').slice(0, 120),
-          words: d.words || []
-        }));
-        await sb.from('custom_decks').upsert(deckRows, { onConflict: 'user_id,client_deck_id' });
-      }
 
       const exams = this.state.examHistory || [];
-      if (exams.length > this.lastSyncedSnapshot.examCount) {
-        const latest = exams[0];
-        if (latest?.examId) {
-          await sb.rpc('rpc_submit_exam_attempt', {
-            p_hsk_level: Number(latest.level || 1),
-            p_exam_code: String(latest.examId),
-            p_exam_type: 'mock',
-            p_skill_scores: latest.skillScores || {},
-            p_total_score: Number(latest.score || 0),
-            p_max_score: Number(latest.maxScore || 100),
-            p_passed: Boolean(latest.passed),
-            p_duration_seconds: Number(latest.durationSeconds || 600),
-            p_answers: latest.answers || {}
-          });
-        }
-        this.lastSyncedSnapshot.examCount = exams.length;
-      }
-
-      if (this.state.inProgressExam?.examId) {
-        const draft = this.state.inProgressExam;
-        await sb.from('exam_attempts').upsert({
-          user_id: uid,
-          hsk_level: Number(draft.level || 1),
-          exam_code: String(draft.examId),
-          exam_type: 'mock',
-          max_score: 100,
-          draft_state: draft,
-          status: 'in_progress'
-        }, { onConflict: 'user_id,exam_code' });
-      }
+      const latestExam =
+        exams.length > this.lastSyncedSnapshot.examCount && exams[0]?.examId
+          ? {
+              level: Number(exams[0].level || 1),
+              examId: String(exams[0].examId),
+              skillScores: exams[0].skillScores || {},
+              score: Number(exams[0].score || 0),
+              maxScore: Number(exams[0].maxScore || 100),
+              passed: Boolean(exams[0].passed),
+              durationSeconds: Number(exams[0].durationSeconds || 600),
+              answers: exams[0].answers || {}
+            }
+          : undefined;
 
       const reports = this.state.errorReports || [];
-      if (reports.length > this.lastSyncedSnapshot.reportCount) {
-        const newest = reports[0];
-        if (newest) {
-          await sb.from('content_reports').insert({
-            user_id: uid,
-            target_ref: String(newest.target || 'Chung'),
-            description: String(newest.desc || '')
-          });
-        }
-        this.lastSyncedSnapshot.reportCount = reports.length;
+      const contentReport =
+        reports.length > this.lastSyncedSnapshot.reportCount && reports[0]
+          ? {
+              target: String(reports[0].target || 'Chung').slice(0, 160),
+              desc: String(reports[0].desc || '').slice(0, 2000)
+            }
+          : undefined;
+
+      const body = {
+        action: 'sync',
+        profile: {
+          name: String(this.state.profile.name || this.currentUsername || 'Học viên').slice(0, 60),
+          avatar: this.state.profile.avatar || '🐼',
+          activeWorld: Number(this.state.profile.activeWorld || 1),
+          hideOnLeaderboard: Boolean(this.state.profile.hideOnLeaderboard),
+          theme: this.state.settings.theme === 'dark' ? 'dark' : 'light',
+          dailyGoalMinutes: Number(this.state.profile.dailyGoalMinutes || 15)
+        },
+        ...(xpDelta > 0 || coinsDelta > 0
+          ? { rewardDelta: { xpDelta, coinsDelta, wordsReviewed: vocabBatch.length } }
+          : {}),
+        ...(vocabBatch.length > 0 ? { vocabBatch } : {}),
+        ...(Array.isArray(this.state.customDecks) && this.state.customDecks.length > 0
+          ? { customDecks: this.state.customDecks }
+          : {}),
+        ...(latestExam ? { latestExam } : {}),
+        ...(this.state.inProgressExam?.examId ? { inProgressExam: this.state.inProgressExam } : {}),
+        ...(contentReport ? { contentReport } : {})
+      };
+
+      const res = await fetch('./api/progress', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok || !out?.ok) {
+        this.setSyncStatus('error');
+        return;
       }
 
+      if (out.progress) {
+        this.state.profile.xp = Number(out.progress.xp ?? this.state.profile.xp);
+        this.state.profile.coins = Number(out.progress.coins ?? this.state.profile.coins);
+        this.state.profile.streak = Number(out.progress.current_streak ?? this.state.profile.streak);
+      }
+
+      vocabBatch.forEach((b) => this.dirtyWords.delete(b.word_id));
+      this.lastSyncedSnapshot = {
+        xp: this.state.profile.xp,
+        coins: this.state.profile.coins,
+        examCount: exams.length,
+        reportCount: reports.length
+      };
       this.pendingSync = false;
-      this.saveLocalCache();
       this.setSyncStatus('saved');
     } catch {
       this.setSyncStatus('error');
     }
   }
 
+  /**
+   * Mục 1.5: Phát hiện tiến độ học tập cũ trên trình duyệt.
+   * Chỉ đề xuất nhập MỘT LẦN và CHỈ KHI tài khoản trên đám mây chưa có sẵn tiến độ (không ghi đè).
+   */
   detectPendingLocalProgress() {
+    if (!this.user || this.hasCloudProgress()) return null;
+
+    const doneFlagKey = `${MIGRATION_DONE_PREFIX}${this.user.id}`;
+    if (safeReadLocal(doneFlagKey)) return null;
+
     const found = [];
-    const guest = safeReadLocal(GUEST_STORAGE_KEY);
-    if (hasMeaningfulProgress(guest)) {
+    const guestRaw = safeReadLocal(GUEST_STORAGE_KEY);
+    const guestValidated = validateLegacyStateClient(guestRaw);
+    if (guestValidated.ok && hasMeaningfulProgress(guestValidated.data)) {
       found.push({
         source: 'guest',
         username: 'khach',
-        displayName: 'Tiến độ Chế độ Khách trên trình duyệt',
-        wordCount: Object.keys(guest.srs || {}).length,
-        xp: Number(guest.profile?.xp || 0),
-        state: guest
+        displayName: 'Tiến độ Chế độ Khách trên trình duyệt này',
+        wordCount: Object.keys(guestValidated.data.srs || {}).length,
+        xp: Number(guestValidated.data.profile?.xp || 0),
+        state: guestValidated.data
       });
+    }
+
+    const legacyAccounts = safeReadLocal(LEGACY_ACCOUNTS_KEY);
+    if (Array.isArray(legacyAccounts)) {
+      legacyAccounts.forEach((acc) => {
+        if (!acc?.username) return;
+        const stRaw = safeReadLocal(`panda_hsk_state_${acc.username}`);
+        const validated = validateLegacyStateClient(stRaw);
+        if (validated.ok && hasMeaningfulProgress(validated.data)) {
+          found.push({
+            source: 'legacy',
+            username: String(acc.username),
+            displayName: String(acc.displayName || acc.username),
+            wordCount: Object.keys(validated.data.srs || {}).length,
+            xp: Number(validated.data.profile?.xp || 0),
+            state: validated.data
+          });
+        }
+      });
+    }
+
+    return found.length > 0 ? found : null;
+  }
+
+  /**
+   * Mục 1.5: Nhập tiến độ cũ 1 lần sau khi người dùng xác nhận, có validate dữ liệu,
+   * tuyệt đối không ghi đè nếu tài khoản đã có tiến độ.
+   */
+  async importLegacyProgressOnce(item) {
+    if (!this.user || !item?.state) {
+      return { ok: false, error: 'Không có dữ liệu hợp lệ để nhập.' };
+    }
+    if (this.hasCloudProgress()) {
+      return {
+        ok: false,
+        skipped: true,
+        error: 'Tài khoản đã có sẵn tiến độ trên hệ thống, không ghi đè dữ liệu hiện có.'
+      };
+    }
+
+    const validated = validateLegacyStateClient(item.state);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
     }
 
     try {
-      const doneFor = typeof window !== 'undefined' ? window.localStorage.getItem(MIGRATION_DONE_KEY) : null;
-      if (!this.user || doneFor !== this.user.id) {
-        const accounts = safeReadLocal(LEGACY_ACCOUNTS_KEY);
-        if (Array.isArray(accounts)) {
-          accounts.forEach((acc) => {
-            const st = safeReadLocal(`panda_hsk_state_${acc.username}`);
-            if (hasMeaningfulProgress(st)) {
-              found.push({
-                source: 'legacy',
-                username: acc.username,
-                displayName: acc.displayName || acc.username,
-                wordCount: Object.keys(st.srs || {}).length,
-                xp: Number(st.profile?.xp || 0),
-                state: st
-              });
-            }
-          });
-        }
+      const res = await fetch('./api/progress', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'import-legacy',
+          legacyState: validated.data
+        })
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body?.ok) {
+        return {
+          ok: false,
+          skipped: Boolean(body?.skipped),
+          error: body?.error || 'Không thể nhập tiến độ cũ.'
+        };
       }
-    } catch {}
 
-    return found.length ? found : null;
+      safeWriteLocal(`${MIGRATION_DONE_PREFIX}${this.user.id}`, {
+        importedAt: new Date().toISOString(),
+        source: item.source
+      });
+      this.clearAllOldBrowserProgress();
+      await this.loadFromCloud();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối khi nhập tiến độ cũ.' };
+    }
   }
 
-  detectLegacyLocalData() {
-    return this.detectPendingLocalProgress();
-  }
-
-  async mergeLocalProgressIntoCloud(item) {
-    if (!this.user || !item?.state) return { ok: false };
-    const st = item.state;
-    const sb = await getSupabase();
-
-    // Gop vao state hien tai truoc (dam bao hoat dong ca khi RPC chua ton tai)
-    Object.entries(st.srs || {}).forEach(([hz, rec]) => {
-      const cur = this.state.srs[hz];
-      if (!cur || (rec.streak || 0) > (cur.streak || 0)) {
-        this.state.srs[hz] = rec;
-        this.dirtyWords.add(hz);
-      }
-    });
-    this.state.profile.xp += Number(st.profile?.xp || 0);
-    this.state.profile.coins += Number(st.profile?.coins || 0);
-    if (Array.isArray(st.customDecks) && st.customDecks.length > 0) {
-      const existingTitles = new Set((this.state.customDecks || []).map((d) => d.title));
-      st.customDecks.forEach((d) => {
-        if (!existingTitles.has(d.title)) this.state.customDecks.push(d);
+  clearAllOldBrowserProgress() {
+    this.clearGuestState();
+    const legacyAccounts = safeReadLocal(LEGACY_ACCOUNTS_KEY);
+    if (Array.isArray(legacyAccounts)) {
+      legacyAccounts.forEach((acc) => {
+        if (acc?.username) safeRemoveLocal(`panda_hsk_state_${acc.username}`);
       });
     }
-
-    if (sb && item.source === 'legacy') {
-      await sb.rpc('rpc_migrate_local_data', { p_payload: st }).catch(() => {});
-      safeWriteLocal(MIGRATION_DONE_KEY, this.user.id);
-    }
-    if (item.source === 'guest') {
-      this.clearGuestState();
-    }
-
-    this.saveLocalCache();
-    await this.flushToCloud();
-    return { ok: true };
+    safeRemoveLocal(LEGACY_ACCOUNTS_KEY);
+    purgeInsecureLegacyAuthKeys();
   }
 
-  async migrateLegacyState(legacyState) {
-    return this.mergeLocalProgressIntoCloud({ source: 'legacy', state: legacyState });
-  }
-
-  markLegacySkipped(clearGuest = false) {
-    if (this.user) safeWriteLocal(MIGRATION_DONE_KEY, this.user.id);
-    if (clearGuest) this.clearGuestState();
+  markLegacySkipped(clearOldData = true) {
+    if (this.user) {
+      safeWriteLocal(`${MIGRATION_DONE_PREFIX}${this.user.id}`, {
+        skippedAt: new Date().toISOString()
+      });
+    }
+    if (clearOldData) {
+      this.clearAllOldBrowserProgress();
+    }
   }
 }
 
